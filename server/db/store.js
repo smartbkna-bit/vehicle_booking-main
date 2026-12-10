@@ -79,10 +79,88 @@ async function getBookingAvailability(date, start, end, vehicleType, excludeId=n
 }
 async function getDayOverview(date,start,end,excludeId) { const exclusion=excludeId?'AND b.id<>?':''; const [[count]]=await pool.execute(`SELECT SUM(status='approved') approvedCount,SUM(status='pending') pendingCount FROM bookings b WHERE booking_date=? ${exclusion}`,[date,...(excludeId?[excludeId]:[])]); const [rows]=await pool.execute(`SELECT v.id,v.plate_number plate,v.vehicle_type_id type,v.status,b.id conflict_id,b.start_time conflict_start,b.end_time conflict_end,b.destination,u.full_name conflict_user FROM vehicles v LEFT JOIN bookings b ON b.vehicle_id=v.id AND b.status='approved' AND b.booking_date=? AND NOT (b.end_time<=? OR b.start_time>=?) ${excludeId?'AND b.id<>?':''} LEFT JOIN users u ON u.id=b.user_id`,[date,start,end,...(excludeId?[excludeId]:[])]); const vehicles=rows.map(v=>({id:v.id,plate:v.plate,type:v.type,maintenance:v.status==='maintenance',busy:!!v.conflict_id,conflict:v.conflict_id?{bookingId:v.conflict_id,userName:v.conflict_user||'-',startTime:v.conflict_start,endTime:v.conflict_end,destination:v.destination}:null})); const available=vehicles.filter(v=>!v.maintenance&&!v.busy).length; return {date,requestedStart:start,requestedEnd:end,approvedCount:Number(count.approvedCount)||0,pendingCount:Number(count.pendingCount)||0,totalVehicles:vehicles.length,availableCount:available,vehicles,quotaFull:available===0}; }
 
-async function listNotificationsByUser(id) { const [r]=await pool.execute('SELECT id,user_id userId,notification_type type,message,booking_id relatedBookingId,is_read `read`,created_at createdAt FROM notifications WHERE user_id=? ORDER BY created_at DESC',[id]); return r; }
-async function createNotification(d) { const id=genId('n'); const now=new Date(); await pool.execute('INSERT INTO notifications (id,user_id,notification_type,message,booking_id,is_read,created_at) VALUES (?,?,?,?,?,0,?)',[id,d.userId,d.type,d.message,d.relatedBookingId||null,now]); return {id,userId:d.userId,type:d.type,message:d.message,relatedBookingId:d.relatedBookingId||null,read:false,createdAt:now}; }
-async function markNotificationRead(id,userId) { const [r]=await pool.execute('UPDATE notifications SET is_read=1 WHERE id=? AND user_id=?',[id,userId]); if (!r.affectedRows) return null; const [rows]=await pool.execute('SELECT id,user_id userId,notification_type type,message,booking_id relatedBookingId,is_read `read`,created_at createdAt FROM notifications WHERE id=?',[id]); return rows[0]||null; }
-async function markAllNotificationsRead(id) { await pool.execute('UPDATE notifications SET is_read=1 WHERE user_id=?',[id]); }
+
+async function listNotificationsByUser(id) {
+  const [r] = await pool.execute(
+    `SELECT
+      notification_id AS id,
+      user_id AS userId,
+      title,
+      notification_type AS type,
+      message,
+      booking_id AS relatedBookingId,
+      is_read AS \`read\`,
+      created_at AS createdAt
+    FROM notifications
+    WHERE user_id=?
+    ORDER BY created_at DESC`,
+    [id]
+  );
+  return r;
+}
+
+async function createNotification(d) {
+  const now = new Date();
+
+  const [result] = await pool.execute(
+    `INSERT INTO notifications
+      (user_id, booking_id, title, message, notification_type, is_read, created_at)
+    VALUES (?, ?, ?, ?, ?, 0, ?)`,
+    [
+      d.userId,
+      d.relatedBookingId || null,
+      d.title || 'แจ้งเตือน',
+      d.message,
+      d.type || null,
+      now
+    ]
+  );
+
+  return {
+    id: result.insertId,
+    userId: d.userId,
+    title: d.title || 'แจ้งเตือน',
+    type: d.type || null,
+    message: d.message,
+    relatedBookingId: d.relatedBookingId || null,
+    read: false,
+    createdAt: now
+  };
+}
+
+async function markNotificationRead(id, userId) {
+  const [r] = await pool.execute(
+    'UPDATE notifications SET is_read=1 WHERE notification_id=? AND user_id=?',
+    [id, userId]
+  );
+
+  if (!r.affectedRows) return null;
+
+  const [rows] = await pool.execute(
+    `SELECT
+      notification_id AS id,
+      user_id AS userId,
+      title,
+      notification_type AS type,
+      message,
+      booking_id AS relatedBookingId,
+      is_read AS \`read\`,
+      created_at AS createdAt
+    FROM notifications
+    WHERE notification_id=?`,
+    [id]
+  );
+
+  return rows[0] || null;
+}
+
+async function markAllNotificationsRead(id) {
+  await pool.execute(
+    'UPDATE notifications SET is_read=1 WHERE user_id=?',
+    [id]
+  );
+}
+
 async function listAdminUserIds() { const [r]=await pool.query("SELECT id FROM users WHERE role='admin'"); return r.map(x=>x.id); }
 async function listExpenses() { const [r]=await pool.query('SELECT id,vehicle_id vehicleId,expense_type type,expense_date date,amount,detail FROM expenses ORDER BY expense_date DESC'); return r; }
 async function createExpense(d) { const id=genId('e'); const amount=Number(d.amount)||0; await pool.execute('INSERT INTO expenses (id,vehicle_id,expense_type,expense_date,amount,detail) VALUES (?,?,?,?,?,?)',[id,d.vehicleId,d.type,d.date,amount,d.detail||'']); if(d.type==='fuel') await pool.execute('UPDATE vehicles SET fuel_used=fuel_used+? WHERE id=?',[amount,d.vehicleId]); if(d.type==='toll') await pool.execute('UPDATE vehicles SET toll_used=toll_used+? WHERE id=?',[amount,d.vehicleId]); return (await listExpenses()).find(x=>x.id===id); }
